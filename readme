@@ -1,0 +1,354 @@
+# 🛰️ Overlap-Aware Drone Mosaicking with Live YouTube Streaming
+
+A GPS/IMU-aided photogrammetry pipeline that turns a folder of nadir drone images of a **pistachio orchard** into:
+
+1. an **incrementally built 2D mosaic**,
+2. a **north-up orthomosaic** produced by a full Structure-from-Motion (SfM) + bundle adjustment + dense-stereo pipeline, and
+3. an **aligned overlay** of the two, so the orthomosaic has the same orientation as the 2D mosaic.
+
+While it runs, the growing mosaic is **streamed live to YouTube** through FFmpeg and RTMP, so you can watch the map assemble image by image from any browser.
+
+| | |
+|---|---|
+| **Input** | 86 DJI nadir RGB images (`DJI_0002` – `DJI_0087`) with EXIF GPS and DJI XMP flight/gimbal metadata |
+| **Survey** | 12 flight lines, flight axis ≈ 67°, ≈ 55 m above ground level, stated overlap 90 % forward / 90 % side |
+| **2D mosaic** | 86 / 86 images placed, ~16 min on Colab |
+| **Orthomosaic** | 86 / 86 images in the model, 8004 × 5805 px at **3.99 cm/px**, ~22 min on Colab |
+| **Total runtime** | ~2,320 s (≈ 39 min) end to end |
+| **Runs on** | Google Colab (CPU is enough; no GPU is used) |
+
+---
+
+## 📑 Table of Contents
+
+1. [What This Project Does](#-what-this-project-does)
+2. [Pipeline Architecture](#-pipeline-architecture)
+3. [Module Details](#-module-details)
+4. [Live YouTube Streaming](#-live-youtube-streaming)
+5. [Results From the Reference Run](#-results-from-the-reference-run)
+6. [Outputs and Logs](#-outputs-and-logs)
+7. [Getting Started](#-getting-started)
+8. [Configuration Reference](#-configuration-reference)
+9. [Repository Structure](#-repository-structure)
+10. [Troubleshooting](#-troubleshooting)
+11. [Limitations and Honest Notes](#-limitations-and-honest-notes)
+12. [Future Work](#-future-work)
+
+---
+
+## 🌳 What This Project Does
+
+Drone surveys of orchards are usually flown with very high image overlap. That is great for reconstruction quality but means every image has dozens of potential neighbours, and matching all of them is expensive. This pipeline uses the **stated overlap and the GPS/IMU metadata** to decide which image pairs are worth matching, and then uses the same metadata as a safety net to reject matches that contradict the flight geometry.
+
+Key ideas:
+
+- **Overlap planning.** From the GPS track, the code detects the flight axis and the individual flight lines, estimates the in-line frame spacing and line spacing, and combines these with the stated overlap to infer the image footprint. It then predicts the overlap of every image pair.
+- **Ranked candidate matching.** For each new image, neighbours are ranked by predicted overlap (no hard minimum-overlap cutoff) and tried best-first, with a cap on partners per image and per flight line.
+- **Pose gating.** A placement is rejected if it lands too far from where its GPS position says it should be, or if the match rotates the image by an angle that contradicts the IMU yaw difference.
+- **Two reconstructions, one orientation.** The 2D mosaic is fast and visually continuous but only approximately geometric. The orthomosaic is geometrically rigorous. Step 3 rotates, scales and (if needed) mirrors the orthomosaic so it lines up with the 2D mosaic for direct comparison.
+- **Full traceability.** Every pair tried, every image placed or skipped, and every rejection reason is written to CSV.
+- **Live viewing.** Each 2D mosaic update is pushed to a YouTube Live stream.
+
+---
+
+## 🏗 Pipeline Architecture
+
+```mermaid
+flowchart TD
+    A[Drone images<br/>EXIF GPS + DJI XMP] --> B[Step 0: Overlap Planner<br/>flight lines, footprint,<br/>predicted pair overlap]
+    B --> C[Step 1: 2D Incremental Mosaic<br/>SIFT + FLANN + MAGSAC homographies<br/>pose gate]
+    B --> D[Step 2: 3D Orthomosaic<br/>SfM, bundle adjustment,<br/>dense stereo DEM, UTM ortho]
+    C --> E[Step 3: Orientation Alignment<br/>rotate / scale / mirror check]
+    D --> E
+    E --> F[Aligned ortho, overlay,<br/>side-by-side check image]
+    C -. live preview .-> G[FFmpeg -> RTMP -> YouTube Live]
+    E -. final frames .-> G
+    C --> H[Step 4: CSV logs]
+    D --> H
+    E --> H
+```
+
+---
+
+## 🔬 Module Details
+
+### Step 0: Overlap Planner (`build_overlap_plan`)
+
+- Reads EXIF GPS and DJI XMP tags (gimbal and flight yaw/pitch/roll, absolute and relative altitude) from every image in parallel.
+- Converts GPS to a local metric frame and finds the **dominant flight axis** from step directions (axis coherence must be ≥ 0.6).
+- Splits images into **flight lines** by looking for gaps in the cross-track coordinate.
+- Measures the median **in-line spacing** and **line spacing**, then derives the footprint from the stated overlap:
+  `footprint_along = spacing_in_line / (1 − forward_overlap)`, `footprint_across = line_spacing / (1 − side_overlap)`.
+- Applies an **IMU tilt shift** to image centres when the above-ground height is known (from `FLIGHT_HEIGHT_AGL_M` or DJI `RelativeAltitude`).
+- Builds a ranked neighbour list per image using a KD-tree and a predicted-overlap score. If no regular survey pattern is recognised, the code falls back to a legacy search for the 2D mosaic and GPS-sector pair selection for SfM.
+
+### Step 1: 2D Incremental Mosaic (`run_2d_mosaic`)
+
+- Images are **prefetched in background threads**; features (SIFT, 4000 per image) are extracted and a **FLANN matcher is prebuilt** per image.
+- Each new image is matched against its best predicted neighbours. Matches are verified with a homography estimated by **USAC-MAGSAC** and filtered by ratio test, minimum match / inlier counts, and a plausible scale range.
+- Placements are classified as `base_frame`, `single_anchor` (one good neighbour) or `fused_multi_neighbour` (several neighbours fused into one transform).
+- The **PoseGate** rejects candidates that:
+  - land too far from their GPS position (tolerance scales with footprint size), or
+  - rotate by an amount that contradicts the IMU yaw difference. The sign convention of the IMU yaw is **auto-calibrated** from the first strong matches.
+- Images are composited with **feathered blending** on a growing canvas, with a live preview after each placement.
+- Every rejected candidate is logged with its reason (`too_few_matches`, `too_few_inliers`, `pose_check_failed`, …).
+
+### Step 2: 3D Orthomosaic (`run_3d_orthomosaic`)
+
+- Cameras are placed in a **UTM** frame; IMU angles provide rotation priors (with automatic **yaw sign and offset calibration**, found to be sign +1, offset +4° in the reference run).
+- Feature matching runs on pairs from the **same overlap plan**, verified with a fundamental-matrix test.
+- Tracks are triangulated and refined with a **bundle adjustment** that uses GPS and IMU priors and can also refine focal length and boresight angles.
+- A **dense-stereo (SGBM) step** on well-conditioned partner pairs builds a DEM, which is smoothed and used for orthorectification.
+- Each image is orthorectified with an **occlusion test**, then assembled with **gain compensation**, **dynamic-programming seam finding** and **multiband blending**. Unmeasured areas are masked and small gaps are filled.
+- The ground sample distance is chosen automatically unless `ORTHO_GSD` is set.
+
+### Step 3: Orientation Alignment (`align_orientation_and_overlay`)
+
+- Builds geometric correspondences between the 2D mosaic and the orthomosaic through the per-image placements of both.
+- Fits a similarity transform (any rotation, uniform scale, **with a mirror check**) using robust estimation.
+- Falls back to feature-based alignment if the geometric fit is weak.
+- Saves the aligned orthomosaic, an alpha overlay on the 2D mosaic, and a side-by-side check image.
+
+### Step 4: Logging (`save_and_download_logs`)
+
+Writes four CSVs (see [Outputs and Logs](#-outputs-and-logs)), prints a per-image table of considered / merged / rejected candidates, and triggers browser downloads in Colab.
+
+---
+
+## 📡 Live YouTube Streaming
+
+The streaming layer is what makes this notebook "live". It is deliberately decoupled from the compute so that slow processing never stalls the stream.
+
+**How it works**
+
+1. `ColabLiveStreamer` launches an **FFmpeg subprocess** that reads raw BGR frames from stdin and publishes to YouTube's RTMP ingest (`rtmp://a.rtmp.youtube.com/live2/<stream-key>`).
+2. A **background thread** writes the latest frame to FFmpeg at a **constant 15 fps**, regardless of how long the pipeline takes between updates. YouTube therefore always receives a steady feed.
+3. `update_display(image, banner)` is **non-blocking**. It letterboxes the image into a 1280 × 720 canvas, draws a banner, and swaps the "current frame" under a lock.
+4. `show_live_preview` is wrapped so that **every 2D mosaic update** goes both to the Colab inline preview and to the stream.
+5. `main()` also pushes the finished 2D mosaic, the orthomosaic and the aligned composite to the stream.
+6. `streamer.close()` shuts the RTMP connection down cleanly in a `finally` block.
+
+**Encoding settings**
+
+| Setting | Value |
+|---|---|
+| Resolution / frame rate | 1280 × 720 @ 15 fps |
+| Video codec | H.264 (`libx264`), `ultrafast` preset, `zerolatency` tune |
+| Bitrate | 2,500 kb/s, max-rate 2,500 kb/s, buffer 5,000 kb/s |
+| Keyframe interval | 2 s (YouTube requirement) |
+| Audio | Silent AAC stereo track (`anullsrc`, 128 kb/s), required by YouTube ingest |
+| Container | FLV over RTMP |
+
+**Setting up the stream**
+
+1. In **YouTube Studio → Create → Go live**, copy your **stream key**.
+2. In Colab, open **🔑 Secrets**, add a secret named `YT_STREAM_KEY` and enable notebook access.
+3. Read it in code (never hard-code it):
+
+   ```python
+   from google.colab import userdata
+   STREAM_KEY = userdata.get("YT_STREAM_KEY").strip()
+   RTMP_DESTINATION = f"rtmp://a.rtmp.youtube.com/live2/{STREAM_KEY}"
+   streamer = ColabLiveStreamer(RTMP_DESTINATION, width=1280, height=720, fps=15)
+   ```
+4. Start the pipeline. The stream appears in YouTube Studio's preview after a few seconds, and you can then click **Go live**.
+
+---
+
+## 📊 Results From the Reference Run
+
+All numbers below are from the logged run on the 86-image pistachio dataset.
+
+### Overlap plan
+
+| Quantity | Value |
+|---|---|
+| Images with GPS / with IMU yaw+pitch | 86 / 86 |
+| Flight lines detected | 12 |
+| Flight axis | 67° |
+| In-line frame spacing | 11.9 m |
+| Line spacing | 6.6 m |
+| Implied footprint (from 90 % / 90 % overlap) | 119.4 m along × 66.3 m across |
+| Candidate pairs | 2,983 (48 – 85 neighbours per image, median 69) |
+| Above-ground height | ≈ 55 m (DJI `RelativeAltitude`) |
+| Max IMU tilt shift applied | 8.1 m |
+
+### 2D incremental mosaic
+
+| Quantity | Value |
+|---|---|
+| Images placed | **86 / 86** |
+| Time | 956 s |
+| IMU yaw sign | +1 (rotation check enabled, 30° limit) |
+| Typical in-line neighbour inliers | ~900 – 1,300 |
+
+Most images were placed via **multi-neighbour fusion**, with 10 – 15 verified neighbours each. The many `too_few_inliers` rejections in the log are expected: they are the far-away candidates in a 90 %-overlap survey that share almost no common content.
+
+### 3D orthomosaic
+
+| Quantity | Value |
+|---|---|
+| Pairs matched / verified | 2,983 / **1,171** |
+| Images in the bundle-adjusted model | **86 / 86** |
+| Output grid | 8004 × 5805 px |
+| Ground sample distance | **3.99 cm/px** |
+| Time | 1,340 s |
+
+### Orientation alignment
+
+| Quantity | Value |
+|---|---|
+| Geometric correspondences | 4,214 |
+| Inliers | 2,785 (66 %) |
+| RMS residual | 20.4 px |
+| Transform | rotate +108.2°, scale ×0.803, **mirrored: no** |
+
+---
+
+## 📦 Outputs and Logs
+
+All files are written to `OUTPUT_DIR` (Google Drive in the reference run).
+
+| File | Description |
+|---|---|
+| `pistachio_2d_mosaic.jpg` | Final 2D incremental mosaic |
+| `orthomosaic_north_up.tif` | North-up orthomosaic from the SfM pipeline |
+| `ortho_aligned_to_2d.png` | Orthomosaic rotated / scaled to match the 2D mosaic |
+| `ortho_overlaid_on_2d_mosaic.jpg` | Alpha overlay of the aligned ortho on the 2D mosaic |
+| `orientation_check_side_by_side.jpg` | Visual sanity check of the alignment |
+| `per_image_matches_log.csv` | One row per image **pair** tried (matches, inliers, predicted overlap, status, reason) |
+| `per_image_summary_log.csv` | One row per **image** (flight line, placement method, anchors, considered and rejected candidates, timing) |
+| `match_matrix_2d.csv` | 86 × 86 inlier-count matrix for the 2D mosaic |
+| `overlap_plan_log.csv` | Flight line, along/cross position and predicted-neighbour count per image |
+
+---
+
+## 🚀 Getting Started
+
+### Requirements
+
+- Python 3.10+ (developed on Colab, Python 3.13)
+- `opencv-python` (needs SIFT, USAC-MAGSAC and SGBM), `numpy`, `scipy`, `Pillow`
+- **FFmpeg** on the system path (pre-installed on Colab) for streaming
+- Images that carry **EXIF GPS** and, ideally, **DJI XMP** metadata
+
+```bash
+pip install opencv-python numpy scipy pillow
+```
+
+### Run on Colab
+
+1. Mount Drive and place your images in a folder:
+
+   ```python
+   from google.colab import drive
+   drive.mount('/content/drive')
+   ```
+2. Set the paths and overlap at the top of the main cell:
+
+   ```python
+   IMAGE_DIR  = Path("/content/drive/MyDrive/pistachio_dataset/images_nadir_RGB")
+   OUTPUT_DIR = Path("/content/drive/MyDrive/pistachio_dataset/incremental_yt")
+   FORWARD_OVERLAP_PCT = 90.0
+   SIDE_OVERLAP_PCT    = 90.0
+   ```
+3. Run the pipeline cell to define everything.
+4. (Optional) Start the streamer as described in [Live YouTube Streaming](#-live-youtube-streaming).
+5. Run:
+
+   ```python
+   try:
+       mosaic = main()
+   finally:
+       if "streamer" in globals() and streamer is not None:
+           streamer.close()
+   ```
+
+You can also override the overlap from the command line when running as a script: `--forward-overlap 80 --side-overlap 70`.
+
+> ⏱ Expect roughly **40 minutes** for 86 images on a standard Colab CPU runtime. Runtime grows quickly with the number of images and neighbours.
+
+---
+
+## ⚙️ Configuration Reference
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `FORWARD_OVERLAP_PCT` / `SIDE_OVERLAP_PCT` | 90 / 90 | Stated survey overlap, used to infer the image footprint |
+| `MAX_NEIGHBOURS_PER_IMAGE` | 86 | Max partners tried per image in the 2D stage |
+| `MAX_PER_FLIGHT_LINE` | 86 | Max partners from any one flight line |
+| `SFM_MAX_PAIRS_PER_IMAGE` | 86 | Same cap for the SfM stage |
+| `ALLOW_GLOBAL_FALLBACK_2D` | `False` | Brute-force all earlier images if no predicted neighbour matches |
+| `FLIGHT_HEIGHT_AGL_M` | `None` | Override flight height; otherwise DJI `RelativeAltitude` |
+| `USE_POSE_GATE_2D` | `True` | Enable GPS/IMU placement gating |
+| `POSE_POS_TOL_FRAC` | 0.35 | Allowed position error as a fraction of footprint size |
+| `POSE_YAW_TOL_DEG` | 30 | Allowed disagreement with IMU yaw difference |
+| `MAX_IMAGE_WIDTH_2D` | 1600 | Working resolution for the 2D mosaic |
+| `SIFT_FEATURES_2D` | 4000 | SIFT features per image (2D stage) |
+| `MIN_MATCHES_2D` / `MIN_INLIERS_2D` | 18 / 12 | Acceptance thresholds for a pair |
+| `RATIO_TEST_2D` | 0.75 | Lowe ratio test |
+| `SIGMA_GPS_XY` / `SIGMA_GPS_Z` | 3 m / 5 m | GPS prior strength in bundle adjustment |
+| `SIGMA_ROT_DEG` | 3° | IMU rotation prior strength |
+| `ORTHO_GSD` / `GSD_SCALE` | `None` / 1.0 | Ground sample distance (auto if `None`) |
+| `BLEND` / `SEAM` | `multiband` / `dp` | Orthomosaic blending and seam strategy |
+| `MAX_PIXELS` | 150 M | Cap on orthomosaic size |
+
+---
+
+## 📁 Repository Structure
+
+```
+.
+├── youtube_streaming.ipynb      # Pipeline + live-streaming notebook
+├── README.md                    # You are here
+└── outputs/                     # Generated mosaics, ortho and CSV logs (not committed)
+```
+
+---
+
+## 🛠 Troubleshooting
+
+| Symptom | Likely cause and fix |
+|---|---|
+| `Stream key not set` warning | Add the `YT_STREAM_KEY` secret in Colab and grant the notebook access |
+| YouTube shows "no data" | FFmpeg exited early (bad key, stream not enabled, or network). Check `streamer.proc.poll()` |
+| `AttributeError: ... no attribute 'update_display'` | An older `ColabLiveStreamer` is still defined. Re-run the cell that defines the threaded streamer |
+| `AttributeError: ... no attribute 'send_frame'` | The pipeline calls the old API. Alias it: `ColabLiveStreamer.send_frame = lambda self, img, banner="", hold_seconds=1.0: self.update_display(img, banner=banner)` |
+| `run_2d_mosaic() got an unexpected keyword argument 'streamer'` | `main()` and `run_2d_mosaic()` come from different versions. Use `main()` that calls `run_2d_mosaic(paths, LOG, plan)` and reads the global `streamer` |
+| Plan says "flight pattern NOT recognised" | Survey is not a regular lawnmower pattern. The pipeline falls back to legacy search (2D) and GPS-sector pairs (SfM), which is slower |
+| Few images placed | Raise `ALLOW_GLOBAL_FALLBACK_2D`, lower `MIN_INLIERS_2D`, or check that overlap values match the real survey |
+
+---
+
+## ⚠️ Limitations and Honest Notes
+
+- **The notebook is an iteration log.** It contains several redefinitions of `ColabLiveStreamer`, patched hooks, and cells that ended in `KeyboardInterrupt` or `AttributeError` while the streaming layer was being debugged. The last cell is the one that completed a full run. Consider consolidating it into one clean script.
+- **Alignment residual is non-trivial.** The orthomosaic-to-2D-mosaic fit had a 20.4 px RMS and 66 % inliers. A 2D mosaic built from homographies is only approximately geometric, so some of that residual is expected, but treat the overlay as a visual aid, not a measurement.
+- **Height above ground is approximate.** It is taken from DJI `RelativeAltitude`, which assumes the take-off point is at ground level.
+- **No independent accuracy check.** There are no ground control points or checkpoints, so absolute accuracy of the orthomosaic is not quantified. Accuracy depends on GPS/IMU quality and the SfM solution.
+- **Georeferencing is not confirmed.** The orthomosaic is saved as `.tif` with plain OpenCV-style writing, and no GeoTIFF library appears in the code. Check whether the file carries a CRS before loading it in GIS software, and add georeferencing (for example with `rasterio`) if you need it.
+- **Orchard imagery is hard for matching.** Repetitive tree rows and texture can create false matches, which is why the pose gate and the overlap plan are important.
+- **Streaming is best-effort.** Colab sessions can disconnect and RTMP can drop. The stream is for monitoring and demos, not a guaranteed recording. The final products are the files on Drive.
+- **Notebook size.** The `.ipynb` is ~3.7 MB because it embeds preview images and logs. Clear outputs before committing.
+
+---
+
+## 🔭 Future Work
+
+- [ ] Consolidate the notebook into a clean module plus a thin Colab launcher
+- [ ] Write a proper **GeoTIFF** with CRS and transform
+- [ ] Evaluate accuracy with ground control points or checkpoints
+- [ ] GPU-accelerate feature extraction and dense stereo
+- [ ] Add automatic stream reconnect and a local MP4 recording fallback
+- [ ] Support more camera metadata formats beyond DJI XMP
+- [ ] Run crop analysis (for example tree counting or vegetation indices) on the finished orthomosaic
+
+---
+
+## 📄 License
+
+Add your license here.
+
+## ✍️ Author
+
+*Your name · your contact or GitHub link*
